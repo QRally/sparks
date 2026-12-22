@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wiring Diagram Helper</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1b1f24;--muted:#5d6673;--line:#d5d9e0;--accent:#0b63ce}
+@media (prefers-color-scheme:dark){:root{--bg:#121417;--card:#1c1f24;--ink:#e8eaed;--muted:#a3abb7;--line:#343a43;--accent:#6aa9ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;padding:12px}
+main{max-width:760px;margin:auto}
+h1{font-size:1.35rem}
+section,.msg{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+label{display:block;font-weight:600;margin:10px 0 4px}
+label.tick{font-weight:400}
+input:not([type=checkbox]),select,textarea{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}
+button{font:inherit;border:0;border-radius:8px;padding:11px 16px;background:var(--accent);color:#fff;font-weight:600;margin-top:10px}
+button.plain{background:transparent;color:var(--accent);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+small{color:var(--muted)}
+img{max-width:100%;margin-top:8px;border-radius:6px;background:#fff}
+.msg{overflow-wrap:anywhere}
+.you{border-left:4px solid var(--accent)}
+.msg h3{font-size:1.05rem;margin:12px 0 4px}
+#status{position:fixed;left:12px;right:12px;bottom:12px;max-width:760px;margin:auto;max-height:40vh;overflow:auto;background:var(--card);border:2px solid var(--accent);border-radius:10px;padding:12px}
+#status:empty{opacity:0;pointer-events:none}
+body{padding-bottom:110px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Wiring Diagram Helper</h1>
+<p id="noscript"><strong>The buttons aren't working in this viewer.</strong> Open the file in a web browser such as Chrome.</p>
+
+<section>
+  <label for="key">Gemini API key</label>
+  <input id="key" type="password" autocomplete="off">
+  <label class="tick"><input id="remember" type="checkbox"> Remember on this device</label>
+  <label for="model">Model</label>
+  <select id="model"><option>gemini-3.8-flash</option></select>
+  <button id="load" class="plain">Check key and list models</button>
+</section>
+
+<section>
+  <label for="file">Wiring diagram (photo or screenshot)</label>
+  <input id="file" type="file" accept="image/*">
+  <img id="preview" alt="Chosen wiring diagram" hidden>
+  <label for="vehicle">Vehicle (make, model, year, engine)</label>
+  <input id="vehicle">
+  <label for="fault">Fault and what you have checked</label>
+  <textarea id="fault" rows="3" placeholder="e.g. Front wipers dead. Washers work. F10 looks OK."></textarea>
+  <button id="trace">Step 1: Trace the wiring</button>
+  <div id="checkbox" hidden>
+    <label for="list">Connections: check against the diagram and correct any mistakes</label>
+    <textarea id="list" rows="14"></textarea>
+    <button id="go">Step 2: I've checked it, get test plan</button>
+  </div>
+  <small><br>AI can misread diagrams. Check the traced circuit against the drawing before you test or replace anything.</small>
+</section>
+
+<div id="chat" aria-live="polite"></div>
+<p id="status" role="status"></p>
+
+<section id="follow" hidden>
+  <label for="reply">Test result or follow-up question</label>
+  <textarea id="reply" rows="2" placeholder="e.g. 12.4V both sides of F10"></textarea>
+  <button id="send">Send</button>
+</section>
+</main>
+
+<script>
+const API = 'https://generativelanguage.googleapis.com/v1beta/';
+const RULES = `You are an automotive electrical diagnostic assistant helping with a wiring diagram.
+Base every circuit claim on the supplied diagram. Never invent wire numbers, pins, fuses or colours. If something is unreadable or ambiguous (crossing lines, junction dots, labels), say so.
+The user's checked connection list overrides your own reading of the diagram. If something in it looks inconsistent, say so instead of silently changing it.
+For a new fault reply with: 1) Traced circuit: power feed, switching, load, earth, with component, pin and wire numbers. 2) Please verify: anything you are unsure of. 3) Tests in order, easiest and most likely first, each with the meter or test lamp connection points, ignition and switch position, the expected reading, and what a wrong reading means.
+For follow-ups, interpret the result and give the next one or two tests.
+Warn before anything that could damage a module or cause injury (test lamps on module signal wires, jumping fuses, shorting). For airbag/SRS or high-voltage hybrid/EV circuits, do not give probing steps: direct the user to the manufacturer's isolation and test procedure.
+Use UK English, short headings and numbered lists. No tables.`;
+
+const TRACE = `Transcribe the connections in this wiring diagram. Do not diagnose.
+Method: take one component connector pin at a time and follow its line, segment by segment, to the other end, including the thin lines inside junction or fuse boxes. Lines that cross join only where there is a dot. Wire numbers can change at in-line connectors. A fuse has an input side and an output side: work out which way the supply flows. For switches and relays, give which pins each contact joins and in which position it is drawn.
+Output plain text, one connection per line, for example: "Comp 3 pin 2 - wire 15 - box 7 conn AB pin 4 - (inside) - fuse F2 output". Group by component. Put [UNSURE] on any line you cannot follow with certainty. No introduction.`;
+
+const $ = id => document.getElementById(id);
+let image = null, history = [], busy = false;
+
+$('noscript').remove();
+
+// Storage can be blocked when a page is opened from a file.
+try { const k = localStorage.getItem('gkey'); if (k) { $('key').value = k; $('remember').checked = true; } } catch (e) {}
+function saveKey() {
+  try {
+    if ($('remember').checked) localStorage.setItem('gkey', $('key').value.trim());
+    else localStorage.removeItem('gkey');
+  } catch (e) {}
+}
+$('remember').onchange = saveKey;
+$('key').onchange = saveKey;
+
+async function call(path, body) {
+  const key = $('key').value.trim();
+  if (!key) throw new Error('Enter your API key first.');
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    res = await fetch(API + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined
+    }).catch(() => { throw new Error('Could not reach Google. Check your internet connection, then try opening the file in Chrome.'); });
+    if (![500, 503].includes(res.status) || attempt === 4) break;
+    $('status').textContent = `Model is busy. Retrying (${attempt} of 3)…`;
+    await new Promise(r => setTimeout(r, attempt * 5000));
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 503) throw new Error('This model is still busy. Pick another from the list or try again shortly.');
+  if (res.status === 429) throw new Error('Usage limit reached for this model. Wait, pick another model, or check billing. ' + (data.error?.message || ''));
+  if (!res.ok) throw new Error(`Google returned ${res.status}: ${data.error?.message || 'no detail'}`);
+  return data;
+}
+
+function setBusy(on, text = '') {
+  busy = on;
+  for (const id of ['trace', 'go', 'send', 'load', 'file']) $(id).disabled = on;
+  $('status').textContent = text;
+}
+
+$('load').onclick = async () => {
+  if (busy) return;
+  setBusy(true, 'Checking key…');
+  try {
+    const data = await call('models?pageSize=1000');
+    const names = data.models
+      .filter(m => m.supportedGenerationMethods?.includes('generateContent'))
+      .map(m => m.name.replace('models/', ''))
+      .filter(n => n.startsWith('gemini') && !/image|tts|audio|live|embedding|robotics/.test(n));
+    if (!names.length) throw new Error('No suitable models found for this key.');
+    const current = $('model').value;
+    $('model').replaceChildren(...names.map(n => new Option(n)));
+    $('model').value = names.includes(current) ? current : names[0];
+    saveKey();
+    setBusy(false, 'Key works. Choose a model if you want a different one.');
+  } catch (e) { setBusy(false, e.message); }
+};
+
+$('file').onchange = () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    // Keep enough resolution for small pin numbers.
+    const scale = Math.min(1, 3000 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * scale);
+    c.height = Math.round(img.height * scale);
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    const jpeg = c.toDataURL('image/jpeg', 0.92);
+    image = jpeg.split(',')[1];
+    $('preview').src = jpeg;
+    $('preview').hidden = false;
+    reset();
+    $('list').value = '';
+    $('checkbox').hidden = true;
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => { image = null; $('status').textContent = 'Could not read that image. Try a JPG or PNG.'; };
+  img.src = url;
+};
+
+function reset() {
+  history = [];
+  $('chat').replaceChildren();
+  $('follow').hidden = true;
+  $('status').textContent = '';
+}
+
+// Escape first, then apply a little formatting.
+function format(text) {
+  return text
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/^#{1,4} (.*)$/gm, '<h3>$1</h3>')
+    .replace(/^(\s*)[*-] /gm, '$1• ')
+    .replace(/\n/g, '<br>');
+}
+
+function show(text, who) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + who;
+  div.innerHTML = format(text);
+  $('chat').append(div);
+  return div;
+}
+
+async function ask(parts, shown) {
+  setBusy(true, 'Reading the diagram… this can take a minute.');
+  const turn = { role: 'user', parts };
+  const mine = show(shown, 'you');
+  try {
+    const data = await call(`models/${$('model').value}:generateContent`, {
+      systemInstruction: { parts: [{ text: RULES }] },
+      contents: [...history, turn]
+    });
+    const cand = data.candidates?.[0];
+    const answer = (cand?.content?.parts || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
+    if (!answer) throw new Error('No answer came back (' + (cand?.finishReason || data.promptFeedback?.blockReason || 'unknown reason') + ').');
+    history.push(turn, cand.content);
+    show(answer + (cand.finishReason === 'MAX_TOKENS' ? '\n\n(Answer cut short. Ask it to continue.)' : ''), 'ai').scrollIntoView();
+    $('follow').hidden = false;
+    setBusy(false);
+    return true;
+  } catch (e) {
+    mine.remove();
+    setBusy(false, e.message);
+    return false;
+  }
+}
+
+$('trace').onclick = async () => {
+  if (busy) return;
+  if (!image) return void ($('status').textContent = 'Choose a diagram first.');
+  reset();
+  setBusy(true, 'Tracing the wiring… this can take a minute.');
+  try {
+    const data = await call(`models/${$('model').value}:generateContent`, {
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data: image } }, { text: TRACE }] }]
+    });
+    const cand = data.candidates?.[0];
+    const list = (cand?.content?.parts || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
+    if (!list) throw new Error('No list came back (' + (cand?.finishReason || 'unknown reason') + ').');
+    $('list').value = list + (cand.finishReason === 'MAX_TOKENS' ? '\n[UNSURE] List cut short.' : '');
+    $('checkbox').hidden = false;
+    setBusy(false, 'Check the list, especially lines marked [UNSURE], then do step 2.');
+  } catch (e) { setBusy(false, e.message); }
+};
+
+$('go').onclick = () => {
+  if (busy) return;
+  const fault = $('fault').value.trim();
+  if (!image) return void ($('status').textContent = 'Choose a diagram first.');
+  if (!fault) return void ($('status').textContent = 'Describe the fault first.');
+  reset();
+  const vehicle = $('vehicle').value.trim() || 'not stated';
+  ask([
+    { inlineData: { mimeType: 'image/jpeg', data: image } },
+    { text: `Vehicle: ${vehicle}\nFault: ${fault}\n\nChecked connection list:\n${$('list').value}` }
+  ], fault);
+};
+
+$('send').onclick = async () => {
+  const text = $('reply').value.trim();
+  if (busy || !text) return;
+  if (await ask([{ text }], text)) $('reply').value = '';
+};
+</script>
+</body>
+</html>
